@@ -1,0 +1,38 @@
+# Compiled binaries
+*.exe
+*.o
+*.obj
+*.lib
+*.exp
+*.dll
+
+# Data files (too large, download separately)
+anndata/*.fbin
+
+# Generated index files
+files/*.bin
+files/*.hnsw
+files/*.index
+
+# IDE
+.vscode/
+.idea/
+
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+
+# CUDA build artifacts
+*.cudafe1.cpp
+*.cudafe1.stub.c
+*.ptx
+*.fatbin
+
+# OS files
+Thumbs.db
+Desktop.ini

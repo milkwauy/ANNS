@@ -1,0 +1,1 @@
+- [ANNS Project Structure](C:\Users\milkw\.claude\projects\D--ANNS-ann-final\memory\project-structure.md) — Directory layout, algorithm organization, build/run scripts

@@ -1,0 +1,16 @@
+-r
+D:\ANNS\ann_final\05_report\vtune_results\vtune_ivf_pq_omp
+--stack-stitching
+--data-limit-mb=1000
+--disk-space-limit=0
+--mrte-type=java,dotnet,python
+--stack-unwind-limit=8388608
+--itt-config=frame
+--itt-config=task,event,counter
+--stackwalk=offline
+--mrte-mode=auto
+--type=cpu:stack
+--interval=10
+--platform-type=151
+--
+D:/ANNS/ann_final/02_cpu_simd_omp/main_ivf_pq_omp.exe

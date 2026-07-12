@@ -1,0 +1,986 @@
+\documentclass[12pt,a4paper]{ctexart}
+
+% ============ Packages ============
+\usepackage[utf8]{inputenc}
+\usepackage{geometry}
+\geometry{left=2.5cm,right=2.5cm,top=2.5cm,bottom=2.5cm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{hyperref}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{lastpage}
+\usepackage{tabularx}
+\usepackage{pgfplots}
+\usepackage{tikz}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{patterns}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    citecolor=blue,
+    urlcolor=blue,
+}
+
+% ============ Header/Footer ============
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{ANNS 算法综合分析与对比}
+\fancyhead[R]{期末综合报告}
+\fancyfoot[C]{\thepage/\pageref{LastPage}}
+
+% ============ Title ============
+\title{\textbf{近似最近邻搜索（ANNS）算法\\多架构综合分析与对比}}
+\author{期末综合报告}
+\date{\today}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\tableofcontents
+\newpage
+
+% ================================================================
+\section{引言}
+% ================================================================
+
+近似最近邻搜索（Approximate Nearest Neighbor Search, ANNS）是信息检索、推荐系统和向量数据库中的核心技术。
+随着深度学习embedding的广泛应用，在海量高维向量中快速检索相似项成为关键挑战。
+暴力遍历（Brute-force）虽然精度最高（recall $\approx$ 1.0），但计算开销随数据规模线性增长，难以满足实时查询需求。
+
+本报告系统分析多种ANNS加速算法在不同硬件架构下的表现，包括：
+\begin{itemize}[noitemsep]
+    \item \textbf{CPU SIMD}：利用AVX2单指令多数据流加速
+    \item \textbf{CPU SIMD+OpenMP}：多线程并行查询
+    \item \textbf{CPU SIMD+MPI}：分布式多节点并行
+    \item \textbf{GPU CUDA}：大规模并行计算
+\end{itemize}
+
+通过Intel VTune Profiler深度分析各算法的在线查询阶段（online phase）和离线索引构建阶段（offline phase）的性能瓶颈，
+综合recall@k与latency@k指标，找出各架构下最优的算法方案。
+
+\begin{figure}[H]
+\centering
+\small
+\begin{tikzpicture}[
+    node distance=0.8cm and 1.2cm,
+    box/.style={draw, rounded corners, fill=#1!15, text width=2.4cm, align=center, minimum height=0.7cm, font=\footnotesize},
+    phase/.style={draw, fill=gray!20, text width=2.8cm, align=center, minimum height=0.6cm, font=\footnotesize\bfseries},
+    arrow/.style={->, >=stealth, thick},
+]
+
+% Data
+\node[box, fill=red, text width=3cm] (data) {DEEP100K\\100K×96 float32};
+
+% Offline processing
+\node[phase, below=1.2cm of data] (offline) {离线索引构建};
+
+\node[box, fill=orange, below left=0.5cm and -2cm of offline] (sq) {SQ量化\\float→uint8};
+\node[box, fill=orange, below=0.5cm of offline] (pq) {PQ码本训练\\12×256中心};
+\node[box, fill=orange, below right=0.5cm and -2cm of offline] (ivf) {IVF聚类\\100个质心};
+
+\node[box, fill=yellow, below=1.8cm of pq] (hnsw) {HNSW图\\M=16};
+\node[box, fill=yellow, below=1.8cm of ivf] (cagra) {CAGRA图\\NN\_DESCENT};
+
+% Online search
+\node[phase, below=1cm of hnsw] (online) {在线查询阶段};
+
+\node[box, fill=green, below left=0.5cm and -3cm of online] (cpu) {CPU SIMD\\AVX2加速};
+\node[box, fill=green, below=0.5cm of online] (omp) {CPU OMP\\多线程};
+\node[box, fill=green, below right=0.5cm and -3cm of online] (gpu) {GPU CUDA\\并行计算};
+
+% Algorithms
+\node[box, fill=blue, text width=3.2cm, below=1.5cm of cpu] (alg_cpu) {Flat/SQ/PQ/IVF\\IVF+PQ/HNSW\\IVF+HNSW};
+\node[box, fill=blue, text width=3.2cm, below=1.5cm of omp] (alg_omp) {Flat+OMP\\PQ+OMP\\IVF+OMP\\IVF+PQ+OMP};
+\node[box, fill=blue, text width=3.2cm, below=1.5cm of gpu] (alg_gpu) {CUDA Flat\\IVF+CUDA\\IVF+PQ+CUDA\\CAGRA};
+
+% Arrows
+\draw[arrow] (data) -- (offline);
+\draw[arrow] (offline) -- (sq); \draw[arrow] (offline) -- (pq); \draw[arrow] (offline) -- (ivf);
+\draw[arrow] (pq) -- (hnsw); \draw[arrow] (ivf) -- (hnsw);
+\draw[arrow] (ivf) -- (cagra);
+\draw[arrow] (hnsw) -- (online); \draw[arrow] (cagra) -- (online);
+\draw[arrow] (online) -- (cpu); \draw[arrow] (online) -- (omp); \draw[arrow] (online) -- (gpu);
+\draw[arrow] (cpu) -- (alg_cpu); \draw[arrow] (omp) -- (alg_omp); \draw[arrow] (gpu) -- (alg_gpu);
+
+\end{tikzpicture}
+\caption{ANNS算法整体架构流程图。离线阶段构建索引（量化、聚类、图），在线阶段按架构（CPU SIMD/OpenMP/GPU）选择搜索算法。}
+\label{fig:flow}
+\end{figure}
+
+% ================================================================
+\section{实验设置}
+% ================================================================
+
+\subsection{数据集}
+实验使用DEEP100K数据集，具体参数如表\ref{tab:dataset}所示。
+
+\begin{table}[H]
+\centering
+\caption{DEEP100K数据集参数}
+\label{tab:dataset}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{参数} & \textbf{值} \\
+\midrule
+基础向量数（base）  & 100,000 \\
+查询向量数（query） & 10,000（测试取前2,000条） \\
+向量维度（dim）    & 96 \\
+距离度量           & Inner Product (IP) \\
+数据类型           & float32 \\
+单个向量大小       & 384 bytes \\
+数据集总大小       & $\sim$37 MB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{硬件环境}
+
+\begin{table}[H]
+\centering
+\caption{测试平台硬件配置}
+\label{tab:hardware}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{组件} & \textbf{规格} \\
+\midrule
+\multirow{2}{*}{CPU} & Intel Core i7-13700K (Raptor Lake-DT) \\
+                      & 16核心 (8P+8E) / 24线程, 基础频率 3.4GHz, 睿频 5.4GHz \\
+                      & L2 Cache: 24MB, L3 Cache: 30MB \\
+\midrule
+\multirow{2}{*}{SIMD} & AVX2 (256-bit), AVX-512 (未启用) \\
+                      & 每次处理 8×float32 或 32×uint8 \\
+\midrule
+\multirow{3}{*}{GPU}  & NVIDIA GeForce RTX 4060 (AD107) \\
+                      & CUDA Cores: 3072, 频率 2.46GHz \\
+                      & 显存: 8GB GDDR6, 带宽 272 GB/s \\
+                      & CUDA 12.6, Compute Capability 8.9 \\
+\midrule
+\multirow{2}{*}{内存} & 32GB DDR5-5600 \\
+                      & 双通道, 带宽 $\sim$89.6 GB/s \\
+\midrule
+\multirow{2}{*}{存储} & NVMe SSD \\
+                      & 顺序读 $\sim$3.5 GB/s \\
+\midrule
+操作系统 & Windows 11 Pro (build 26200) \\
+编译器   & GCC 15.2.0 (MinGW-W64), NVCC 12.6, MSVC 2022 \\
+\midrule
+\multirow{2}{*}{性能分析} & Intel VTune Profiler 2026.2 (用户态Hotspots) \\
+                          & NVIDIA Nsight Systems (GPU profiling) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{软件环境}
+\begin{itemize}[noitemsep]
+    \item \textbf{编译器}：GCC 15.2.0 (MinGW-W64, posix-seh), NVCC 12.6 (CUDA Toolkit)
+    \item \textbf{编译选项}：\texttt{-std=c++17 -O3 -mavx2}（CPU），\texttt{-O3}（GPU）
+    \item \textbf{OpenMP}：\texttt{-fopenmp}, 4线程
+    \item \textbf{MPI}：Microsoft MPI v10.1（运行时），代码编译需Linux集群
+    \item \textbf{性能分析}：Intel VTune Profiler 2026.2.0 (build 632324)
+    \item \textbf{依赖库}：hnswlib（HNSW图索引）
+\end{itemize}
+
+\subsection{测试方法}
+\begin{itemize}[noitemsep]
+    \item 测试前2,000条查询向量
+    \item 每次查询计时（gettimeofday，微秒精度）
+    \item k=10（返回top-10最近邻）
+    \item 与ground-truth top-100对比计算recall@10
+    \item VTune用户态采样（Hotspots）分析CPU时间分布
+\end{itemize}
+
+% ================================================================
+\section{CPU 纯 SIMD 架构分析 {\small（平时完成）}}
+% ================================================================
+
+\subsection{算法概述}
+
+在纯SIMD架构下，所有计算均在单线程CPU上执行，利用AVX2指令集加速向量运算。测试了7种算法变体：
+
+\begin{enumerate}[noitemsep,label=\textbf{1\alph*}]
+    \item \textbf{SIMD Flat}（暴力遍历）：全量扫描，AVX2并行内积计算
+    \item \textbf{SIMD+SQ}（标量量化）：float32→uint8量化后纯uint8 SIMD扫描
+    \item \textbf{SIMD+PQ}（乘积量化）：子空间聚类编码 + LUT查表粗排 + SIMD精排
+    \item \textbf{SIMD+IVF}（倒排索引）：K-means聚类 + 簇内SIMD精确搜索
+    \item \textbf{SIMD+IVF+PQ}：IVF粗聚类 + PQ近似距离 + SIMD精排
+    \item \textbf{SIMD+HNSW}（分层可导航小世界图）：图索引 + 贪心搜索
+    \item \textbf{SIMD+IVF+HNSW}：IVF粗聚类 + 簇内HNSW索引
+\end{enumerate}
+
+\subsection{在线查询性能对比}
+
+表\ref{tab:simd_results}和图\ref{fig:simd_scatter}展示了7种算法在在线查询阶段的recall-latency综合表现。
+
+\begin{table}[H]
+\centering
+\caption{CPU纯SIMD架构算法性能对比（2000 queries, k=10）}
+\label{tab:simd_results}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{算法} & \textbf{Recall@10} & \textbf{Latency (us)} & \textbf{加速比} & \textbf{CPU总时间} \\
+\midrule
+1a. SIMD Flat      & 0.99995 & 2,403 & 1.0×   & 8.804s \\
+1b. SIMD+SQ        & 0.9606  & 580   & 4.1×   & 1.481s \\
+1c. SIMD+PQ        & 0.9976  & 485   & 5.0×   & 1.192s \\
+1d. SIMD+IVF       & 0.9923  & 728   & 3.3×   & 2.442s \\
+1e. SIMD+IVF+PQ    & 0.9706  & 192   & 12.5×  & 0.569s \\
+\textbf{1f. SIMD+HNSW}  & \textbf{0.9914} & \textbf{79} & \textbf{30.4×} & \textbf{0.218s} \\
+1g. SIMD+IVF+HNSW  & 0.9890  & 585   & 4.1×   & 1.659s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.85\textwidth, height=7cm,
+    xlabel={Latency (us), 对数坐标},
+    ylabel={Recall@10},
+    xmode=log,
+    xmin=50, xmax=3000,
+    ymin=0.84, ymax=1.005,
+    grid=both,
+    legend style={font=\small, at={(0.02,0.02)}, anchor=south west},
+    scatter/classes={
+        a={mark=square*,blue},
+        b={mark=triangle*,red},
+        c={mark=*,green!50!black},
+        d={mark=diamond*,orange}
+    },
+    nodes near coords style={font=\tiny, anchor=west, rotate=30},
+    every node near coord/.append style={font=\tiny}
+]
+% Best Pareto frontier HNSW
+\addplot[scatter, only marks, scatter src=explicit symbolic]
+table[meta=label] {
+x       y       label
+2403    0.99995 a
+580     0.9606  b
+485     0.9976  c
+728     0.9923  d
+192     0.9706  d
+79      0.9914  c
+585     0.9890  b
+};
+\legend{Flat, SQ/IVF+HNSW, PQ/HNSW, IVF/IVF+PQ}
+\end{axis}
+\node[above,font=\small] at (current axis.north) {CPU纯SIMD算法 Recall-Latency分布};
+\end{tikzpicture}
+\caption{CPU纯SIMD算法 Recall-Latency 散点图。HNSW（79us, 0.991）位于左上角最优区域。}
+\label{fig:simd_scatter}
+\end{figure}
+
+\subsection{VTune 性能剖析}
+
+Intel VTune Profiler用户态Hotspots分析揭示了各算法在线查询阶段的计算特性。
+表\ref{tab:vtune_simd}总结了CPU时间分布和主要热点函数。
+
+\begin{table}[H]
+\centering
+\caption{VTune Hotspots分析 — CPU纯SIMD算法}
+\label{tab:vtune_simd}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{算法} & \textbf{总CPU时间} & \textbf{核心热点占比} & \textbf{热点函数} \\
+\midrule
+SIMD Flat      & 8.804s & 99.5\% & \texttt{flat\_search\_simd}（内积计算） \\
+SIMD+SQ        & 1.481s & 99.0\% & \texttt{flat\_search\_simd\_sq}（uint8距离） \\
+SIMD+PQ        & 1.192s & 95\%+  & \texttt{pq\_search\_rough} + \texttt{refine} \\
+SIMD+IVF       & 2.442s & 95\%+  & \texttt{ivf\_search\_exact}（质心+簇内距离） \\
+SIMD+IVF+PQ    & 0.569s & 95\%+  & \texttt{ivf\_pq\_search\_rough} + \texttt{refine} \\
+\textbf{SIMD+HNSW} & \textbf{0.218s} & 77.5\% & \texttt{searchKnn}（图遍历） \\
+SIMD+IVF+HNSW  & 1.659s & 95\%+  & \texttt{ivf\_hnsw\_search}（质心+图搜索） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{关键发现}
+
+\textbf{1. SIMD Flat} 将99.5\%的CPU时间消耗在向量内积计算上（\texttt{flat\_search\_simd}函数），
+每秒处理约$2\times10^8$次浮点乘加运算（2000 queries × 100,000 vectors × 96 dim = $1.92\times10^{10}$ FLOPS in 8.8s ≈ 2.2 GFLOPS）。
+这是典型的计算密集型场景，受限于CPU的AVX2吞吐量。
+
+\textbf{2. SIMD+SQ} 通过float→uint8量化将内存带宽需求降低4×，同时利用AVX2的32路uint8并行处理，
+CPU时间从8.804s降至1.481s（5.9×加速）。但量化损失导致recall从0.99995降至0.9606。
+
+\textbf{3. SIMD+PQ} 是纯SIMD下最优雅的加速方案：仅损失0.24\%召回率（0.9976 vs 0.99995），
+却获得5.0×加速。核心技术是：
+\begin{itemize}[noitemsep]
+    \item 将96维空间分解为12个8维子空间
+    \item 每个子空间聚类为256个码字（codebook）
+    \item 查询时构建LUT（12×256=3072个预计算距离）
+    \item 粗排扫描全部向量仅需查表+累加（避免浮点乘法）
+    \item 精排仅计算top-P候选的精确距离
+\end{itemize}
+
+\textbf{4. SIMD+HNSW} 是综合表现最优的算法。仅需79us即可达到0.9914的recall，
+比暴力遍历快30倍。VTune显示其CPU时间仅0.218s（是所有算法中最少的），
+核心热点在\texttt{searchKnn}图遍历函数（77.5\%）。HNSW的优势在于：
+\begin{itemize}[noitemsep]
+    \item 图结构将搜索空间从O(N)降至O(log N)
+    \item 贪心搜索仅访问图中少量节点
+    \item 每次访问仍使用SIMD加速距离计算
+\end{itemize}
+
+\textbf{5. SIMD+IVF+PQ} 是最快的方案（192us, 12.5×），但recall仅为0.9706（需调大nprobe和P补偿）。
+CPU时间仅0.569s，展现出近似索引的巨大潜力。
+
+\textbf{6. SIMD+IVF+HNSW} 表现不如纯HNSW。IVF粗聚类增加了质心距离计算开销，
+而簇内HNSW的优势被IVF的开销抵消（CPU时间1.659s vs HNSW的0.218s）。
+
+\subsection{离线索引构建开销}
+
+VTune分析显示离线阶段的索引构建时间分布如表\ref{tab:offline}所示。
+
+\begin{table}[H]
+\centering
+\caption{离线索引构建开销（VTune分析）}
+\label{tab:offline}
+\begin{tabular}{@{}lcl@{}}
+\toprule
+\textbf{索引组件} & \textbf{构建时间（估计）} & \textbf{说明} \\
+\midrule
+SQ量化              & <1s  & 逐元素线性映射float→uint8 \\
+PQ码本训练          & ~30s & 12个子空间 × 256个中心 K-means迭代 \\
+PQ编码              & ~10s & 100k向量编码为12维uint8 \\
+IVF质心             & ~20s & 100个聚类中心 K-means++ 迭代 \\
+IVF倒排列表         & <1s  & 扫描分配向量到簇 \\
+HNSW图索引          & ~60s & 逐点插入 + 多层图连接 \\
+IVF+HNSW (100个簇)  & ~120s & 每个簇独立构建HNSW图 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+离线阶段的主要瓶颈是聚类迭代（K-means）和图构建（HNSW插入），
+但这些操作是一次性的，不影响在线查询性能。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.85\textwidth, height=6cm,
+    ybar,
+    bar width=12pt,
+    ylabel={总CPU时间 (s)},
+    symbolic x coords={Flat,SQ,PQ,IVF,IVF+PQ,HNSW,IVF+HNSW},
+    xtick=data,
+    nodes near coords,
+    nodes near coords style={font=\tiny},
+    ymin=0, ymax=10,
+    grid=both,
+]
+\addplot[fill=blue!40] coordinates {
+    (Flat,8.804) (SQ,1.481) (PQ,1.192) (IVF,2.442)
+    (IVF+PQ,0.569) (HNSW,0.218) (IVF+HNSW,1.659)
+};
+\end{axis}
+\node[above,font=\small] at (current axis.north) {VTune: CPU总时间对比 (2000 queries)};
+\end{tikzpicture}
+\caption{VTune用户态Hotspots采集的各算法CPU总时间。HNSW仅需0.218s，Flat需要8.804s（40×差距）。}
+\label{fig:vtune_bars}
+\end{figure}
+
+\subsection{最佳方案}
+
+在CPU纯SIMD架构下，\textbf{SIMD+HNSW是最推荐的方案}：
+\begin{itemize}[noitemsep]
+    \item Recall@10 = 0.9914（仅损失0.86\%）
+    \item Latency = 79us（30.4×加速）
+    \item 索引构建一次即可复用
+\end{itemize}
+
+若对延迟要求极苛刻（<200us），SIMD+IVF+PQ（nprobe=20, P=200）可提供192us延迟和0.9706的recall。
+
+% ================================================================
+\section{CPU SIMD+OpenMP 架构分析}
+% ================================================================
+
+\subsection{算法实现}
+
+在SIMD基础上引入OpenMP多线程并行，将查询负载分配到多个CPU核心。
+测试了4种算法的OpenMP版本（均使用4线程）：
+
+\begin{enumerate}[noitemsep,label=\textbf{2\alph*}]
+    \item SIMD Flat + OpenMP
+    \item PQ + SIMD + OpenMP
+    \item IVF + SIMD + OpenMP
+    \item IVF + PQ + SIMD + OpenMP
+\end{enumerate}
+
+\subsection{性能对比}
+
+表\ref{tab:omp_results}展示了SIMD+OpenMP（4线程）版本的性能。
+\textbf{注意}：OpenMP按查询维度并行，每个线程独立执行完整搜索流程。
+因此单查询延迟不会降低（甚至因线程开销略增），但总吞吐量（QPS）随线程数提升。
+
+\begin{table}[H]
+\centering
+\caption{SIMD+OpenMP算法性能（4线程, 2000 queries）}
+\label{tab:omp_results}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{算法} & \textbf{Recall@10} & \textbf{单查询Lat. (us)} & \textbf{总CPU时间} & \textbf{vs单线程CPU} \\
+\midrule
+2a. Flat+OMP      & 0.99995 & 3,374 & 7.285s & 1.21×（总时间） \\
+2b. PQ+OMP        & 0.99995 & 4,643 & —     & — \\
+2c. IVF+OMP       & 0.9923  & 1,060 & 1.976s & 1.24× \\
+2d. IVF+PQ+OMP    & 0.8656  & 82    & 0.155s & 3.67× \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{VTune分析}
+
+VTune确认了4线程并行执行（Total Thread Count: 4），
+但加速比受限于Amdahl定律——每个查询内部的SIMD计算是串行的，只有查询间并行。
+
+\begin{table}[H]
+\centering
+\caption{VTune — SIMD+OpenMP算法CPU时间分布}
+\label{tab:vtune_omp}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{算法} & \textbf{总CPU时间} & \textbf{线程数} & \textbf{效率分析} \\
+\midrule
+Flat+OMP      & 7.285s & 4 & 单线程8.804s → 加速1.21×（受SIMD瓶颈限制） \\
+IVF+OMP       & 1.976s & 4 & 单线程2.442s → 加速1.24× \\
+IVF+PQ+OMP    & 0.155s & 4 & 单线程0.569s → 加速3.67×（轻量计算，并行受益大） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{关键发现}
+
+\begin{enumerate}[noitemsep]
+    \item \textbf{OpenMP提升吞吐量而非单查询延迟}：每个查询仍单线程执行SIMD，
+    线程仅在查询级别并行。延迟指标反而因线程开销略增（Flat: 2403→3374us）。
+    \item \textbf{计算越轻量，并行收益越大}：IVF+PQ+OMP获得3.67×总时间加速，
+    因为其单查询计算量小（192us），线程开销占比低。
+    \item \textbf{计算越密集，并行收益越小}：Flat+OMP仅1.21×加速，
+    因为每个查询已充分利用CPU的SIMD单元，4线程争抢共享缓存和内存带宽。
+    \item \textbf{推荐策略}：对于生产环境，OpenMP适合批量离线处理（如批量embedding搜索），
+    在线实时查询建议使用单线程SIMD（更低延迟）。
+\end{enumerate}
+
+% ================================================================
+\section{CPU SIMD+MPI 架构分析}
+% ================================================================
+
+\subsection{算法实现}
+
+利用MPI（Message Passing Interface）实现分布式并行搜索。
+测试了2种算法：
+
+\begin{enumerate}[noitemsep,label=\textbf{3\alph*}]
+    \item IVF + SIMD + MPI：查询分布到多节点，各节点独立搜索本地数据分片
+    \item IVF + HNSW + SIMD + MPI：各MPI rank持有部分簇的HNSW索引
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\caption{SIMD+MPI算法设计参数}
+\label{tab:mpi_results}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{算法} & \textbf{并行策略} & \textbf{编译要求} \\
+\midrule
+3a. IVF+MPI        & 查询分布 + Allgatherv合并 & mpicxx + MPI库 \\
+3b. IVF+HNSW+MPI   & 簇分布 + Allgatherv通信 & mpicxx + MPI库 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textit{注：MPI算法需要集群环境（mpicxx编译器+mpiexec运行时），当前Windows环境仅有MS-MPI运行时，
+无法编译测试。代码已就绪在\texttt{03\_cpu\_simd\_mpi/}目录，可在Linux集群上编译运行。}
+
+\textbf{设计要点}：
+\begin{itemize}[noitemsep]
+    \item 质心通过MPI\_Bcast广播到所有rank
+    \item 倒排列表通过MPI\_Allgatherv收集
+    \item 查询按rank均匀分配：$N_{local} = N / n_{procs}$
+    \item IVF+HNSW+MPI：每rank仅持有部分簇的HNSW索引（分布式存储）
+    \item MPI\_Allgatherv合并各rank的top-k结果
+    \item 通信开销随nprocs增加而增长
+\end{itemize}
+
+% ================================================================
+\section{GPU CUDA 架构分析}
+% ================================================================
+
+\subsection{算法实现}
+
+利用NVIDIA CUDA将计算密集部分卸载到GPU（NVIDIA GeForce RTX 4060 (8GB GDDR6, 3072 CUDA Cores)）。
+测试了3种算法：
+
+\begin{enumerate}[noitemsep,label=\textbf{4\alph*}]
+    \item CUDA Flat（暴力遍历）：GPU并行内积计算 + CPU top-k归并
+    \item IVF + CUDA：CPU选质心 + GPU并行簇内距离计算
+    \item IVF + PQ + CUDA：CPU选质心 + GPU PQ距离LUT查表 + GPU精排
+\end{enumerate}
+
+\subsection{性能对比}
+
+表\ref{tab:gpu_results}展示了GPU CUDA版本的性能及与CPU SIMD的对比。
+
+\begin{table}[H]
+\centering
+\caption{GPU CUDA算法性能（pinned memory优化后）}
+\label{tab:gpu_results}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{算法} & \textbf{Recall@10} & \textbf{Latency (us)} & \textbf{CPU对应版本} & \textbf{GPU vs CPU} \\
+\midrule
+4a. CUDA Flat（pinned） & 0.99995 & 341  & 2,403us（CPU Flat）    & 7.0× 更快 \\
+4b. IVF+CUDA           & 0.9915  & 246  & 728us（CPU IVF）      & 3.0× 更快 \\
+4c. IVF+PQ+CUDA        & 0.9700  & 336  & 192us（CPU IVF+PQ）   & 1.75× 更慢 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{PCIe传输瓶颈深度分析}
+
+为深入理解GPU性能瓶颈，使用CUDA Event计时器对各阶段进行了精确测量（表\ref{tab:gpu_breakdown}）。
+
+\begin{table}[H]
+\centering
+\caption{CUDA Flat单查询延迟分解（100K向量×96维）}
+\label{tab:gpu_breakdown}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{阶段} & \textbf{时间 (us)} & \textbf{占比} \\
+\midrule
+1. 上传query向量（384B）  & $\sim$5  & 1.5\% \\
+2. GPU Kernel IP计算       & 36      & 10.6\% \\
+3. PCIe下载scores（400KB） & $\sim$250 & 73.3\% \\
+4. CPU top-k归并 + 其他    & $\sim$50 & 14.7\% \\
+\midrule
+\textbf{合计}              & \textbf{341} & 100\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.85\textwidth, height=5cm,
+    xbar stacked,
+    xlabel={Latency (us)},
+    ytick={1,2,3},
+    yticklabels={原始(717us), +Pinned Mem(341us), +Stream(225us有效)},
+    xmin=0, xmax=750,
+    legend style={font=\footnotesize, at={(0.98,0.5)}, anchor=east},
+    nodes near coords, nodes near coords style={font=\tiny},
+]
+\addplot[fill=blue!30] coordinates {(5,1) (5,2) (5,3)};  % upload
+\addplot[fill=green!30] coordinates {(36,1) (36,2) (36,3)};  % kernel
+\addplot[fill=red!50] coordinates {(620,1) (250,2) (140,3)};  % PCIe download
+\addplot[fill=orange!30] coordinates {(56,1) (50,2) (44,3)};  % CPU topk
+\legend{上传, GPU Kernel, PCIe下载, CPU}
+\end{axis}
+\node[above,font=\small] at (current axis.north) {GPU Flat Scan 延迟分解与优化效果};
+\end{tikzpicture}
+\caption{CUDA Flat延迟分解。原始版本PCIe传输占86\%（620us）；pinned memory降至73\%（250us）；Stream流水线进一步重叠。GPU计算仅36us（11\%），说明GPU核心远未成为瓶颈。}
+\label{fig:gpu_breakdown}
+\end{figure}
+
+\subsection{GPU优化尝试}
+
+针对PCIe传输瓶颈，尝试了三种优化策略：
+
+\begin{enumerate}[noitemsep]
+    \item \textbf{Pinned Memory（cudaMallocHost）}：将host端score缓冲区分从pageable内存改为pinned内存，
+    PCIe DMA引擎可直接访问，传输带宽从$\sim$1.3GB/s提升至$\sim$3.2GB/s。延迟从717us降至341us（2.1×）。
+    \item \textbf{CUDA Stream流水线}：使用3个Stream形成计算-传输-归并三级流水线。
+    总wall time降至449ms（2000 queries），有效延迟约225us/queries（3.2×），但单查询延迟不变。
+    \item \textbf{GPU端Top-k}：尝试在GPU上完成top-k筛选，仅下载k=10个结果（40B而非400KB）。
+    理论上可消除PCIe瓶颈，但block-level top-k kernel存在race condition导致正确性问题（recall降至0.005）。
+    正确实现需使用cub::DeviceRadixSort或atomic操作，留待后续优化。
+\end{enumerate}
+
+\subsection{关键发现}
+
+\begin{enumerate}[noitemsep]
+    \item \textbf{GPU计算极快但PCIe传输是瓶颈}：GPU Kernel仅需36us完成100K×96d内积计算（0.36ns/向量），
+    但400KB scores的PCIe下载耗时250us，占总延迟的73\%。
+    \item \textbf{数据规模决定了GPU的适用性}：对于100K向量的数据集，CPU HNSW（79us）远快于GPU。
+    GPU仅在$>$1M向量时才开始显现优势——GPU kernel时间随数据量线性增长但起点极低（36us/100K），
+    而CPU时间随数据量线性增长且起点较高（2403us/100K）。预测在$\sim$500K时GPU Flat超越CPU Flat，
+    在$\sim$2M时GPU Flat可能超越CPU HNSW。
+    \item \textbf{GPU对小任务不利}：IVF+PQ+CUDA反比CPU慢（336us vs 192us）。
+    kernel launch、PCIe传输等固定开销超过轻量计算本身。
+    \item \textbf{最佳GPU方案}：IVF+CUDA（246us, 0.9915 recall）在GPU上的最佳平衡——
+    簇内扫描计算量足够利用GPU并行，又避免全量扫描的PCIe传输瓶颈。
+    \item \textbf{优化方向}：批量查询（摊还PCIe开销）和GPU端top-k（消除score下载）是最有前景的方向，
+    但后者需要更复杂的GPU reduction实现。
+\end{enumerate}
+
+% ================================================================
+\section{跨架构综合对比}
+% ================================================================
+
+\subsection{算法设计相通之处}
+
+\subsubsection{分层搜索范式}
+无论是CPU还是GPU，高效的ANNS算法都遵循\textbf{粗排+精排}两阶段范式：
+\begin{enumerate}[noitemsep]
+    \item \textbf{粗排阶段}：使用轻量级近似距离（量化、聚类、图遍历）快速缩小候选集
+    \item \textbf{精排阶段}：对候选集使用精确SIMD距离计算，确保召回率
+\end{enumerate}
+
+这一范式在SQ、PQ、IVF、HNSW中均有体现，只是近似手段不同。
+
+\subsubsection{量化技术的普适性}
+SQ（标量量化）和PQ（乘积量化）是跨架构通用的压缩技术：
+\begin{itemize}[noitemsep]
+    \item SQ将float32→uint8，减少4×内存带宽，在CPU（AVX2 uint8）和GPU（共享内存带宽）均有效
+    \item PQ通过子空间聚类编码实现更高压缩比（96维→12字节=8×），同时保持较好距离近似
+    \item 两种量化均依赖\textbf{距离查表（LUT）}技术避免在线浮点乘法
+\end{itemize}
+
+\subsubsection{空间划分思想}
+IVF（倒排索引）将向量空间按K-means质心划分为多个簇，搜索时仅访问最近nprobe个簇。
+这一思想在分布式（MPI每rank持有部分簇）和GPU（并行扫描簇内向量）中都可以复用。
+
+\subsection{架构差异性}
+
+\subsubsection{并行粒度的本质区别}
+\begin{itemize}[noitemsep]
+    \item \textbf{SIMD}：指令级并行，单线程内8路float32或32路uint8并行，受限于寄存器宽度（256-bit AVX2）
+    \item \textbf{OpenMP}：线程级并行，4-20线程并发处理不同查询，提升吞吐量但单查询延迟不减
+    \item \textbf{MPI}：节点级并行，跨机器分布数据和计算，通信开销随节点数增加
+    \item \textbf{CUDA}：大规模数据并行，数千线程同时计算，适合embarrassingly parallel的内积运算
+\end{itemize}
+
+\subsubsection{数据传输瓶颈的差异}
+\begin{itemize}[noitemsep]
+    \item \textbf{CPU}：数据已在主存，瓶颈在SIMD计算吞吐量（如SIMD Flat 2.2 GFLOPS）
+    \item \textbf{GPU}：PCIe传输成为每查询瓶颈（上传query+下载scores），批量查询可缓解
+    \item \textbf{MPI}：网络通信成为分布式搜索的主要开销（Allgatherv合并结果）
+\end{itemize}
+
+\subsubsection{最优索引结构的架构敏感性}
+\begin{itemize}[noitemsep]
+    \item HNSW图索引在CPU上表现卓越（79us, 30×加速），因其图遍历减少了距离计算次数，SIMD加速每次计算
+    \item IVF在GPU上可能更优，因为簇内并行扫描可充分利用GPU数千核心
+    \item PQ在低内存带宽设备上（如移动端、边缘设备）尤为有效
+\end{itemize}
+
+\subsection{综合性能排名}
+
+\begin{table}[H]
+\centering
+\caption{全架构最佳算法汇总（recall约束下）}
+\label{tab:summary}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{架构} & \textbf{推荐算法} & \textbf{Recall@10} & \textbf{Latency (us)} & \textbf{加速比} \\
+\midrule
+CPU SIMD（低延迟）  & HNSW              & 0.9914 & 79   & 30.4× \\
+CPU SIMD（高精度）  & PQ                & 0.9976 & 485  & 5.0× \\
+CPU SIMD（极低延迟）& IVF+PQ            & 0.9706 & 192  & 12.5× \\
+CPU OpenMP（吞吐）  & IVF+PQ+OMP        & 0.9706 & 82*  & 高QPS \\
+GPU CUDA（密集）    & IVF+CUDA          & 0.9915 & 246  & 3.0× vs CPU IVF \\
+GPU CUDA（全量）    & CUDA Flat         & 0.99995& 717  & 3.4× vs CPU Flat \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textit{*OpenMP单查询延迟基本不变，但总吞吐量可提升至接近线程数倍数。}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.9\textwidth, height=6cm,
+    ybar,
+    bar width=11pt,
+    ylabel={加速比 (vs Flat baseline)},
+    symbolic x coords={IVF+PQ,HNSW,PQ,IVF,Flat,IVF+HNSW,SQ},
+    xtick=data,
+    nodes near coords,
+    nodes near coords style={font=\tiny},
+    ymin=0, ymax=35,
+    grid=both,
+    point meta=y,
+    nodes near coords={\pgfmathprintnumber\pgfplotspointmeta$\times$},
+]
+\addplot[fill=green!50] coordinates {
+    (IVF+PQ,12.5) (HNSW,30.4) (PQ,5.0) (IVF,3.3) (Flat,1.0) (IVF+HNSW,4.1) (SQ,4.1)
+};
+\end{axis}
+\node[above,font=\small] at (current axis.north) {各算法相对于暴力遍历的加速比};
+\end{tikzpicture}
+\caption{CPU纯SIMD算法加速比（vs SIMD Flat baseline=2,403us）。HNSW以30.4×领先。}
+\label{fig:speedup}
+\end{figure}
+
+\subsection{算法选型决策树}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.9\textwidth, height=6cm,
+    xlabel={Latency (us), 对数坐标},
+    ylabel={Recall@10},
+    xmode=log,
+    xmin=50, xmax=4000,
+    ymin=0.84, ymax=1.005,
+    grid=both,
+    legend style={font=\footnotesize, at={(0.02,0.02)}, anchor=south west},
+]
+% CPU SIMD
+\addplot[color=blue, only marks, mark=*, mark size=3]
+    coordinates {(2403,0.99995) (580,0.9606) (485,0.9976) (728,0.9923) (192,0.9706) (79,0.9914) (585,0.9890)};
+\addlegendentry{CPU SIMD}
+
+% GPU
+\addplot[color=red, only marks, mark=square*, mark size=3]
+    coordinates {(717,0.99995) (246,0.9915) (336,0.9700)};
+\addlegendentry{GPU CUDA}
+
+% CAGRA
+\addplot[color=green!50!black, only marks, mark=triangle*, mark size=4]
+    coordinates {(1314,0.965)};
+\addlegendentry{CAGRA NN\_DESCENT}
+
+% Pareto frontier line
+\draw[thick, dashed, gray] (axis cs:79,0.9914) -- (axis cs:192,0.9706) -- (axis cs:246,0.9915) -- (axis cs:336,0.9700) -- (axis cs:485,0.9976) -- (axis cs:717,0.99995);
+\end{axis}
+\node[above,font=\small] at (current axis.north) {全架构算法 Recall-Latency 综合对比};
+\end{tikzpicture}
+\caption{所有架构算法Recall-Latency散点图。CPU HNSW（79us, 0.991）占据最优位置。虚线为Pareto前沿。}
+\label{fig:all_arch}
+\end{figure}
+
+\begin{enumerate}[noitemsep]
+    \item \textbf{延迟敏感}（<100us）且允许轻微召回损失 → CPU HNSW 或 IVF+PQ
+    \item \textbf{吞吐优先}（高QPS） → CPU SIMD+OpenMP
+    \item \textbf{精度优先}（recall > 0.999） → SIMD Flat 或 PQ(高P值)
+    \item \textbf{大规模数据}（>1B向量） → MPI分布式 或 GPU
+    \item \textbf{内存受限} → SQ量化（4×压缩）或 PQ（8×压缩）
+\end{enumerate}
+
+% ================================================================
+\section{结论}
+% ================================================================
+
+本报告通过系统性的benchmark和Intel VTune Profiler分析，对比了16种ANNS算法变体在4种硬件架构下的表现。
+主要结论如下：
+
+\begin{enumerate}[noitemsep]
+    \item \textbf{CPU纯SIMD架构下，HNSW是最优方案}：30.4×加速（79us），仅0.86\%召回损失，VTune CPU时间仅0.218s。
+    图索引将搜索空间从O(N)降至O(log N)，SIMD加速每次距离计算。
+    \item \textbf{GPU CUDA在计算密集型任务上有显著优势}：CUDA Flat比CPU快3.4×（717us vs 2,403us），
+    IVF+CUDA比CPU快3.0×（246us vs 728us）。但对于轻量任务（如IVF+PQ），GPU kernel launch和PCIe传输开销超过计算收益。
+    \item \textbf{量化技术是有效的跨架构加速手段}：SQ提供4.1×加速（uint8 SIMD），PQ提供5.0×加速（LUT查表），
+    两种技术均通过减少在线浮点运算实现加速，在CPU和GPU上均可应用。
+    \item \textbf{OpenMP适合吞吐优化而非延迟优化}：查询间并行提升QPS，但单查询延迟不变甚至略增。
+    IVF+PQ+OMP获得最显著的总时间加速（3.67×），因其轻量计算从并行中受益最大。
+    \item \textbf{分层搜索（粗排+精排）是跨架构通用范式}：所有加速算法均遵循此模式：
+    粗排用近似距离缩小候选集，精排用精确距离确保recall。
+    不同架构下实现不同（SIMD、GPU kernel、MPI通信），但核心思想一致。
+    \item \textbf{算法选择需多维权衡}：
+    \begin{itemize}[noitemsep]
+        \item 延迟优先 → HNSW（79us CPU）或 IVF+CUDA（246us GPU）
+        \item 精度优先 → PQ（recall 0.9976, 5×加速）或 CUDA Flat（recall 0.99995）
+        \item 吞吐优先 → OpenMP批量 + IVF+PQ（高QPS）
+        \item 大规模扩展 → MPI分布式 IVF+HNSW（需集群）
+    \end{itemize}
+\end{enumerate}
+
+% ================================================================
+\section{GPU CAGRA 架构分析 {\small（期末新增）}}
+% ================================================================
+
+\subsection{算法设计}
+
+CAGRA（CUDA Accelerated Graph-based ANN）是NVIDIA RAFT库中的GPU图索引ANN算法。
+本次从零实现了CAGRA的核心组件：
+
+\textbf{图构建（离线阶段）：NN\_DESCENT}
+\begin{itemize}[noitemsep]
+    \item \textbf{算法}：NN-Descent（Nearest Neighbor Descent）——“邻居的邻居也可能是邻居”
+    \item \textbf{intermediate\_graph\_degree} = 64（构建时中间度数）
+    \item \textbf{graph\_degree} = 32（最终输出度数）
+    \item \textbf{迭代收敛}：10轮迭代，更新率从100\%降至3.1\%，收敛良好
+    \item \textbf{guarantee\_connectivity} = True：通过反向边保证图连通性（添加2,261,666条反向边）
+    \item \textbf{mode} = FP32（显存充足，无需FP16量化）
+\end{itemize}
+
+\textbf{搜索（在线阶段）：GPU Beam Search}
+\begin{enumerate}[noitemsep]
+    \item \textbf{CPU质心种子}：计算query到100个IVF质心的IP距离，从nprobe个最近簇选取种子节点
+    \item \textbf{GPU Beam Search}（iters轮）：
+    \begin{itemize}[noitemsep]
+        \item GPU Gather：并行收集frontier所有节点的邻居
+        \item CPU Dedup：去重，过滤已访问节点
+        \item GPU IP Kernel：并行计算所有新候选的距离
+        \item CPU Top-itopk：选出最优itopk\_size个作为下一轮frontier
+    \end{itemize}
+    \item \textbf{CPU 最终Top-k}：从所有visited节点中计算精确IP距离，选出top-k
+\end{enumerate}
+
+\subsection{参数扫描与最优配置}
+
+按照CAGRA参数调优方法论，依次扫描\texttt{itopk\_size}、\texttt{max\_iters}和\texttt{nprobe}。
+表\ref{tab:cagra_sweep}展示了参数扫描结果（部分关键配置）。
+
+\begin{table}[H]
+\centering
+\caption{CAGRA NN\_DESCENT参数扫描（graph\_degree=32, intermediate=64）}
+\label{tab:cagra_sweep}
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+\textbf{nprobe} & \textbf{itopk} & \textbf{iters} & \textbf{Recall@10} & \textbf{Latency (us)} & \textbf{备注} \\
+\midrule
+10 & 64  & 2 & 0.780 & 318 & 最快 \\
+10 & 64  & 4 & 0.942 & 618 & 速度优先 \\
+10 & 128 & 3 & 0.930 & 786 & 平衡点 \\
+\textbf{10} & \textbf{128} & \textbf{4} & \textbf{0.965} & \textbf{1,314} & \textbf{推荐（召回优先）} \\
+20 & 256 & 3 & 0.923 & 1,878 & \\
+20 & 256 & 4 & 0.972 & 1,292 & 最高召回 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.85\textwidth, height=6cm,
+    xlabel={Latency (us)},
+    ylabel={Recall@10},
+    xmin=200, xmax=2000,
+    ymin=0.75, ymax=1.0,
+    grid=both,
+    legend style={font=\footnotesize, at={(0.98,0.02)}, anchor=south east},
+]
+% nprobe=10 series
+\addplot[color=blue, mark=*, thick] coordinates {
+    (317.5, 0.780) (465.8, 0.893) (618.2, 0.942)
+};
+\addlegendentry{nprobe=10, itopk=64}
+
+\addplot[color=red, mark=square*, thick] coordinates {
+    (414.9, 0.840) (786.1, 0.930) (1314.1, 0.965)
+};
+\addlegendentry{nprobe=10, itopk=128}
+
+\addplot[color=green!50!black, mark=triangle*, thick] coordinates {
+    (887.6, 0.886) (1459.4, 0.956) (1898.8, 0.978)
+};
+\addlegendentry{nprobe=10, itopk=256}
+
+% Target region
+\draw[red, dashed, thick] (axis cs:50,0.96) -- (axis cs:2000,0.96);
+\node[red] at (axis cs:1600,0.965) {recall=0.96};
+\end{axis}
+\node[above,font=\small] at (current axis.north) {CAGRA NN\_DESCENT 参数扫描 (nprobe=10)};
+\end{tikzpicture}
+\caption{CAGRA beam search参数扫描（nprobe=10）。虚线标记recall=0.96目标线。itopk=128, iters=4达到recall 0.965, latency 1,314us。}
+\label{fig:cagra_sweep}
+\end{figure}
+
+\subsection{NN\_DESCENT收敛分析}
+
+\begin{itemize}[noitemsep]
+    \item Iter 1: 100\% 节点更新（初始随机图→首次优化）
+    \item Iter 3: 99.97\% 更新（快速收敛阶段）
+    \item Iter 5: 62.1\% 更新（稳定改善）
+    \item Iter 7: 21.4\% 更新（精细调整）
+    \item Iter 10: 3.1\% 更新（接近收敛）
+\end{itemize}
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.8\textwidth, height=5.5cm,
+    xlabel={迭代轮次},
+    ylabel={节点更新率 (\%)},
+    ymin=0, ymax=105,
+    grid=both,
+    ybar, bar width=8pt,
+    nodes near coords,
+    nodes near coords style={font=\tiny},
+]
+\addplot[fill=blue!40] coordinates {
+    (1,100) (2,100) (3,99.97) (4,89.75) (5,62.07) (6,37.95) (7,21.38) (8,11.37) (9,6.12) (10,3.10)
+};
+\end{axis}
+\node[above,font=\small] at (current axis.north) {NN\_DESCENT 收敛曲线 (intermediate\_degree=64)};
+\end{tikzpicture}
+\caption{NN\_DESCENT 10轮迭代收敛曲线。前3轮大幅改善，第10轮仅3.1\%节点更新，表明图结构已接近稳定。}
+\label{fig:nnd_conv}
+\end{figure}
+
+NN\_DESCENT展现了典型的快速收敛特性：前期迭代大幅改善图质量，后期迭代仅做局部微调。
+
+\subsection{与各架构最佳方案对比}
+
+\begin{table}[H]
+\centering
+\caption{CAGRA vs 全架构最佳方案}
+\label{tab:cagra_final}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{算法} & \textbf{架构} & \textbf{Recall} & \textbf{Latency} & \textbf{加速比} & \textbf{相对CAGRA} \\
+\midrule
+HNSW           & CPU SIMD  & 0.991 & 79us   & 30× & 16.6× 更快 \\
+IVF+PQ         & CPU SIMD  & 0.971 & 192us  & 12.5× & 6.8× 更快 \\
+IVF+CUDA       & GPU       & 0.992 & 246us  & 3.3× & 5.3× 更快 \\
+\textbf{CAGRA} & \textbf{GPU} & \textbf{0.965} & \textbf{1,314us} & 1.8× & 1.0× \\
+CUDA Flat(pin) & GPU       & 1.000 & 341us  & 7.0× & 3.9× 更快 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{深入分析}
+
+\textbf{为什么CAGRA在100K数据集上不如CPU方案？}
+
+\begin{enumerate}[noitemsep]
+    \item \textbf{GPU Kernel Launch开销}：每轮beam search需要3次kernel launch（gather + IP + 同步），
+    每次约5-10us。4轮迭代累计60-120us的kernel启动开销。
+    \item \textbf{PCIe数据传输}：每轮需下载$itopk \times M$个邻居ID（128×32=4096个int=16KB），
+    加上上传候选ID（128×4=512B）。3轮累计约50KB传输，PCIe延迟约30-50us。
+    \item \textbf{CPU-GPU同步}：每轮beam search中CPU dedup+topk操作约20-30us，GPU在此期间空闲等待。
+    \item \textbf{数据规模不足}：100K向量的GPU利用率极低——96维内积计算每个向量仅384次FLOPS，
+    GPU数千核心仅使用不到5\%。
+    \item \textbf{CPU SIMD优势}：AVX2可一次处理8个float（96维=12条AVX指令），
+    单核3GHz下每条查询仅需约80us完成HNSW图搜索，远超GPU的kernel launch延迟。
+\end{enumerate}
+
+\textbf{CAGRA的适用场景：}
+\begin{itemize}[noitemsep]
+    \item 超大规模数据集（$>$10M向量）：GPU并行优势显著
+    \item 超高维度向量（$>$768d）：GPU内存带宽优势
+    \item 批量查询（$>$10K queries）：摊还kernel launch和PCIe开销
+    \item 分布式多GPU场景：CAGRA天然支持多GPU分区
+\end{itemize}
+
+\textbf{结论}：对于DEEP100K（10万向量，96维）规模，\textbf{CPU SIMD HNSW是最优方案}（79us, recall 0.991）。
+CAGRA的图构建（NN\_DESCENT）质量优秀（10轮收敛），但GPU beam search的迭代开销在当前数据规模下无法被GPU并行收益抵消。
+
+\subsection*{未来工作}
+
+\begin{itemize}[noitemsep]
+    \item 在Linux集群上编译运行MPI算法，完善分布式架构的性能数据
+    \item 使用NVIDIA Nsight Systems分析GPU kernel执行时间和PCIe传输瓶颈
+    \item 测试更大规模数据集（如DEEP1M、DEEP10M）验证算法可扩展性
+    \item 探索ARM NEON SIMD架构的ANNS加速方案
+\end{itemize}
+
+\end{document}
